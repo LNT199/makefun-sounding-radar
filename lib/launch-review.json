@@ -1,0 +1,19 @@
+{
+  "reviewed": "2026-12-08",
+  "scope": "Selected public documents for the ten v0.42 leaders and selected token transitions. A finding about these documents is not proof that a launch exists or does not exist elsewhere. Not an input to rankings, eligibility, or forecasts.",
+  "rows": {
+    "steakhouse-financial": ["Vault wrapper", "Original vault live by Jan 2024; Base V2 is a later migration (see README). gsteakETH wraps steakETH for vault vetoes, not a native token launch.", "https://forum.morpho.org/t/steakhouse-metamorpho-vaults-are-upgrading-their-guardian-setups-to-fully-trustless/527"],
+    "veda": ["Historical points", "Veda's 2024 announcement distinguishes Veda Points, Lombard Lux and the LBTCv vault token. It does not confirm a Veda token or current eligibility.", "https://www.veda.tech/blog/lombard-launch"],
+    "gauntlet": ["Curated vault", "Morpho identifies USDC Prime on Base as its v2 vault and Gauntlet as curator. A vault position is not evidence of a Gauntlet token launch.", "https://app.morpho.org/base/vault/0x050cE30b927Da55177A4914EC73480238BAD56f0/gauntlet-usdc-prime"],
+    "usdd": ["Existing stablecoin", "USDD documents an existing USD-pegged product. The sealed watchlist entry stays for coverage; this source is not a separate launch announcement.", "https://docs.usdd.io/introduction"],
+    "nonce-capital": ["Curated vault", "The ether.fi Liquid Reserve listing identifies Nonce as curator of an ether.fi vault. It does not document a Nonce token.", "https://beta.ether.fi/app/cash/earn/liquid/reserve"],
+    "upshift": ["Points documented", "Upshift's points API distinguishes internal points and external protocol point balances. A leaderboard does not establish token conversion.", "https://docs.upshift.finance/rest-api/institutional/points"],
+    "bittensor-dtao": ["Existing subnet assets", "Dynamic TAO uses existing TAO and subnet-specific alpha in separate pools. Alpha is not evidence of a unified future dTAO launch.", "https://www.bittensor.com/docs/concepts/staking-pools"],
+    "onre": ["Points and product asset", "OnRe documents points for participation involving ONyc. Program participation is not evidence of a separate issuer token or conversion promise.", "https://docs.onre.finance/onyc-in-defi/onre-points-program"],
+    "rockawayx": ["Vault shares", "RockawayX says users receive a token representing a proportional vault share. The announcement is about Morpho vaults, not a new RockawayX token.", "https://www.rockawayx.com/insights/rockawayx-launches-three-curated-vaults-on-morpho"],
+    "symbiotic": ["Points documented", "Symbiotic describes program points tied to economic security. This page does not confirm a standalone token or conversion.", "https://docs.symbiotic.fi/get-started/resources/points-program"],
+    "infinifi": ["Traded after snapshot", "INFI spot opened on KuCoin at 15:30 UTC on 2026-11-17, after the seal. Day-one circulating cap is unverified; neither the IUSD stablecoin cap nor a later INFI cap is a launch label. Coverage only.", "https://www.kucoin.com/announcement/en-world-premiere-infinifi-infi-listed-on-kucoin", "2026-12-11"],
+    "doppler-finance": ["Native token launched", "Doppler confirms XDP launched on 2026-09-28, before the sealed snapshot. This required row remains visible for coverage only, not a new-token opportunity.", "https://blog.doppler.finance/blog/xdp-first-month-recap"],
+    "mezo-earn": ["Native token launched", "MEZO launched on 2026-04-01. Keep the required sealed row for coverage, not a new-token opportunity. veBTC tracks locked BTC, not MEZO.", "https://mezo.org/docs/users/mezo/emissions", "2026-12-10"]
+  }
+}
