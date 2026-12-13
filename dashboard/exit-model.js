@@ -1,53 +1,55 @@
-// Paper rehearsals: a Morpho-style vault withdrawal that can fall back to an
-// in-kind lending position, and a queued exit where maturity alone does not
-// put assets in the wallet. Nothing here is a quote.
+// Offline exit accounting: split a hypothetical withdrawal into
+// cash received, in-kind market position, balance left in the
+// vault, and a modelled fee. Amounts are fictional fixtures for
+// rehearsal, never a liquidity quote.
 (function () {
-  var cents = function (v) {
-    var n = Math.min(100000000, Math.max(0, Number(v) || 0));
-    return Math.round(n * 100);
-  };
-  window.exitScenario = function (input) {
-    var request = cents(input.request), direct = cents(input.direct);
-    var capacity = cents(input.capacity);
-    var feeRate = Math.max(0, Number(input.feePct) || 0) / 100;
-    var out = {wallet: 0, market: 0, vault: 0, fee: 0, status: ''};
-    if (request === 0) {
-      out.status = 'Enter a positive request amount.';
-      return out;
+  function clamp(value, low, high) {
+    var n = Number(value);
+    if (!Number.isFinite(n)) n = 0;
+    return Math.min(high, Math.max(low, n));
+  }
+  function cents(value) {
+    return Math.round(value * 100) / 100;
+  }
+  // amount: requested exit. direct: dollars the vault can pay
+  // directly. capacity: optional ceiling on direct payment.
+  // feePct: modelled fee percentage taken from the direct leg.
+  function exitScenario(amount, direct, mode, capacity, feePct) {
+    var requested = clamp(amount, 0, 1e12);
+    var directAvailable = clamp(direct, 0, requested);
+    var cap = clamp(capacity, 0, 1e12);
+    var feeRate = clamp(feePct, 0, 100) / 100;
+    var directGross = Math.min(directAvailable, cap > 0 ? cap : requested);
+    var wallet = 0;
+    var market = 0;
+    var vault = requested;
+    var fee = 0;
+    var status;
+    if (requested === 0) {
+      status = "Nothing requested: enter an amount to rehearse the exit split.";
+      vault = 0;
+    } else if (mode === "queued") {
+      status =
+        "Queued: the full amount stays in the vault until settlement; a queued request is not cash received.";
+    } else if (mode === "available") {
+      fee = cents(directGross * feeRate);
+      wallet = cents(directGross - fee);
+      vault = cents(requested - directGross);
+      status =
+        vault > 0
+          ? "Available-only: direct liquidity is paid to the wallet and the remainder stays in the vault."
+          : "Available-only: direct liquidity covers the whole request, less the modelled fee.";
+    } else {
+      fee = cents(directGross * feeRate);
+      wallet = cents(directGross - fee);
+      market = cents(requested - directGross);
+      vault = 0;
+      status =
+        market > 0
+          ? "Full exit: the direct leg reaches the wallet and the rest leaves as an in-kind market position, not cash."
+          : "Full direct exit: the whole request reaches the wallet, less the modelled fee.";
     }
-    var directPart = Math.min(request, direct), remainder = request - directPart;
-    out.wallet = directPart / 100;
-    if (remainder === 0) {
-      out.status = 'Full direct exit: preview covers request in wallet USDC.';
-      return out;
-    }
-    if (input.mode !== 'available') {
-      out.vault = remainder / 100;
-      out.status = 'Partial direct exit: remainder stays in vault'
-        + (input.mode === 'unavailable' ? '; no in-kind route.' : '.');
-      return out;
-    }
-    var gross = Math.min(remainder, capacity);
-    var net = Math.round(gross / (1 + feeRate));
-    out.market = net / 100;
-    out.fee = (gross - net) / 100;
-    out.vault = (remainder - gross) / 100;
-    out.status = gross < remainder
-      ? 'Capacity-limited: part in kind, rest stays in vault.'
-      : 'In-kind conversion: shortfall as lending position, net of fee.';
-    return out;
-  };
-  // Fixed queue fixture: 100 shares, 24h maturity, 12h to solve. The states
-  // separate queued, eligible, and actually paid.
-  window.queueFixture = function (state) {
-    var table = {
-      pending: [100, 0, 0, 12, 'Pending, hour 12: queued, unmatured, wallet empty.'],
-      eligible: [100, 0, 0, 30, 'Eligible, hour 30, unfilled: matured, still queued, wallet empty.'],
-      expired: [100, 0, 0, 37, 'Expired, hour 37: lapsed unfilled, still queued here, unpaid.'],
-      cancelled: [0, 100, 0, 37, 'Cancelled after hour 37: 100 shares returned, no output.'],
-      filled: [0, 0, 99, 30, 'Filled, hour 30: queue empty, 99 assets in wallet (paper).'],
-    };
-    var r = table[state] || table.pending;
-    return {queued: r[0], returned: r[1], wallet: r[2], hour: r[3], status: r[4]};
-  };
+    return { wallet: cents(wallet), market: cents(market), vault: cents(vault), fee: cents(fee), status: status };
+  }
+  window.ExitModel = { exitScenario: exitScenario };
 })();
