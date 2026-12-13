@@ -1,227 +1,412 @@
-// Sounding Radar: rank pre-token protocols by the market cap the sealed
-// snapshot implies if a token launched, with a costed exit rehearsal per row.
-import {createHash} from 'node:crypto';
-import {copyFileSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
-import {join} from 'node:path';
-import {NON_COMPARABLE, CHANGE_BOUNDS, ageDays, assetId, calibrate, comparablesOf,
-  datedSorted, explain, intervalAudit, neighbors, pairAudit, predictLog,
-  rankStress} from './lib/valuation.mjs';
-import {CARRY_RATE, buildPlan, modeledCarry} from './lib/farm.mjs';
-import {validateBoard} from './lib/board-shape.mjs';
-import {buildDossier} from './vendor/makefun-board.ts';
+// Sounding Radar: rank pre-token protocols from a sealed snapshot.
+//
+// Reads one pinned snapshot, accounts for every protocol in a
+// ledger, values the ranked rows against priced comparables, and
+// writes a static offline dashboard plus the board as JSON.
+
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  ageDays,
+  assetId,
+  calibrate,
+  CHANGE_BOUNDS,
+  fitModel,
+  predictLog,
+  quantile,
+} from "./lib/valuation.mjs";
+import { carryRate, farm, modeledCarry } from "./lib/farm.mjs";
+import { validateFarmSteps } from "./lib/board-shape.mjs";
+import { buildDossier } from "./vendor/makefun-board.ts";
+
+const SNAPSHOT_SHA256 =
+  "42a71213519479f3a180cc5010cbbf6bd18a2447fa0ad29e4c5122b6c9184393";
+const repoRoot = dirname(fileURLToPath(import.meta.url));
 
 process.umask(0o022);
-const root = import.meta.dirname;
-const args = process.argv.slice(2);
-const flag = (name: string) => {
-  const i = args.indexOf(name);
-  return i >= 0 ? args[i + 1] : null;
-};
-function snapshotPath(): string {
-  const given = flag('--input') || process.env.MAKEFUN_INPUT_DIR || '/input/snapshot.json';
-  if (given.endsWith('.json')) return given;
-  return join(given, 'snapshot.json');
-}
-const outDir = flag('--output') || process.env.MAKEFUN_OUTPUT_DIR || '/output';
-const preview = args.includes('--preview');
-const EXPECTED_SHA = '42a71213519479f3a180cc5010cbbf6bd18a2447fa0ad29e4c5122b6c9184393';
-const sha256 = (data: any) => createHash('sha256').update(data).digest('hex');
-const bucket = (slug: string) => parseInt(sha256(slug).slice(0, 8), 16) % 5;
-const clampUsd = (v: number) => Math.min(1e14, Math.max(1, Math.round(v)));
 
-const raw = readFileSync(snapshotPath());
-const digest = sha256(raw);
-if (digest !== EXPECTED_SHA)
-  throw new Error(`Snapshot sha256 mismatch: got ${digest}, expected ${EXPECTED_SHA}`);
-const snap = JSON.parse(raw.toString('utf8'));
-const protocols = snap.protocols, watchlist: string[] = snap.watchlist;
-const slugs = new Set<string>();
-for (const p of protocols) {
-  if (slugs.has(p.slug)) throw new Error('Duplicate slug: ' + p.slug);
-  slugs.add(p.slug);
-}
-for (const s of watchlist)
-  if (!slugs.has(s)) throw new Error('Watchlist slug missing from protocols: ' + s);
-const watch = new Set(watchlist);
-
-// Classification: one lane and one stated reason for every protocol, applied
-// in a fixed order so the audit ledger can be replayed rule by rule.
-const CONTEXT: Record<string, any> = {
-  'usdd': {heading: 'Required coverage, existing product asset',
-    text: 'USDD documentation describes an existing stablecoin, so this is not a fresh launch candidate. The sealed watchlist placement is preserved for coverage, and the entry carries a no-capital coverage hold.',
-    source: 'USDD docs, core features, reviewed 2026-12-07'},
-  'sentora-curator': {heading: 'Current product family, historical parent unknown',
-    text: 'DefiLlama now groups Sentora Curator under Sentora, but that does not establish the sealed parent field or show that a parent token trades.',
-    source: 'DefiLlama Sentora profile, reviewed 2026-12-08'},
-  'polymarket-international': {heading: 'Unranked, read-only identity review',
-    text: 'This protocol sits off the sealed watchlist. Official documentation distinguishes settlement collateral and outcome positions from a new protocol token; that is not evidence of a launch, and no wagering workflow is provided.',
-    source: 'Polymarket docs, reviewed 2026-12-07'},
-};
-const DERIVATIVE = /\b(wrapped|staked|staking|restaked|bridged)\b/i;
-const VERSION = / (?:v\d+(?:\.\d+)?|\d+\.\d+)$/i;
-const EXCHANGE = /^(binance|coinbase|bybit|kraken|bitget|okx|bitfinex|gemini)\b/i;
-function classify(p: any) {
-  if (watch.has(p.slug)) return ['Ranked', 'Watchlist'];
-  if (p.symbol || p.gecko_id || p.mcap_usd > 0)
-    return ['Recorded token', 'Token identifier or positive market cap is already recorded'];
-  if (NON_COMPARABLE.has(p.category)) return ['Excluded', p.category];
-  if (DERIVATIVE.test(p.name) || VERSION.test(p.name))
-    return ['Excluded', 'Name carries a derivative or version marker'];
-  if (EXCHANGE.test(p.name)) return ['Excluded', 'Name is linked to an exchange'];
-  if (p.tvl_usd >= snap.floor_usd)
-    return ['Uncertain', 'At or above the floor but off the watchlist; parent field unavailable in the sealed snapshot'];
-  if (p.category == null)
-    return ['Uncertain', 'No category recorded, so product lineage cannot be assessed'];
-  return ['Ranked', 'Early'];
-}
-const ledger: any[] = [], tallies: Record<string, number> = {};
-let offListHold = 0;
-for (const p of protocols) {
-  const [lane, reason] = classify(p);
-  tallies[lane] = (tallies[lane] || 0) + 1;
-  if (lane === 'Uncertain' && p.tvl_usd >= snap.floor_usd && !watch.has(p.slug)) offListHold++;
-  ledger.push({name: p.name, slug: p.slug, lane, reason, tvl: p.tvl_usd,
-    category: p.category, context: CONTEXT[p.slug] || null});
+function parseArgs(argv: string[]) {
+  const args: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--preview") args.preview = true;
+    else if (argv[i] === "--input") args.input = argv[++i];
+    else if (argv[i] === "--output") args.output = argv[++i];
+    else throw new Error(`unknown argument: ${argv[i]}`);
+  }
+  return args;
 }
 
-// Valuation, then the honesty checks that reuse only training-side data.
-const comps = comparablesOf(protocols);
-const cal = calibrate(comps, snap.as_of, bucket);
-const dated = datedSorted(comps);
-const holdout = dated.slice(dated.length - cal.recentN);
-const holdoutAssets = new Set(holdout.map(assetId));
-const nestedTrain = dated.slice(0, dated.length - cal.recentN)
-  .filter(p => !holdoutAssets.has(assetId(p)));
-const nestedCal = calibrate(nestedTrain, snap.as_of, bucket);
-const heldError = (k: number) => {
-  const beta = k === nestedCal.selected ? nestedCal.beta : null;
-  const residuals = holdout.map(p => Math.abs(Math.log(p.mcap_usd)
-    - predictLog(k, beta, p, snap.as_of))).sort((a, b) => a - b);
-  const mid = residuals.length >> 1;
-  const med = residuals.length % 2 ? residuals[mid]
-    : (residuals[mid - 1] + residuals[mid]) / 2;
-  return Math.round(Math.exp(med) * 1000) / 1000;
-};
-const nested = [nestedCal.selected, heldError(nestedCal.selected), heldError(0)];
-const audit = intervalAudit(comps, snap.as_of, bucket, cal.selected);
-const {pairs, errorWins} = pairAudit(comps, cal, bucket);
-
-// Board rows: ranked protocols only, valued by the selected specification.
-const ranked = protocols.filter((p: any) => watch.has(p.slug) || classify(p)[0] === 'Ranked');
-const rows = ranked.map((p: any) => {
-  const value = Math.exp(predictLog(cal.selected, cal.beta, p, snap.as_of));
-  const {plan, steps} = buildPlan(p);
-  return {rank: 0, slug: p.slug, name: p.name,
-    tier: watch.has(p.slug) ? 'Watchlist' : 'Early', category: p.category,
-    chains: p.chains, tvl: p.tvl_usd, growth: p.change_7d,
-    age: ageDays(p, snap.as_of), implied_value_usd: clampUsd(value),
-    low: clampUsd(value * Math.exp(cal.band[0])),
-    high: clampUsd(value * Math.exp(cal.band[1])),
-    explain: explain(p, snap.as_of, cal.selected, cal.beta),
-    comps: neighbors(p, comps, snap.as_of), plan, farm_steps: steps};
-}).sort((a: any, b: any) => b.implied_value_usd - a.implied_value_usd
-  || (a.slug < b.slug ? -1 : 1));
-rows.forEach((row: any, i: number) => row.rank = i + 1);
-validateBoard(rows, watchlist);
-const bySlug = new Map(protocols.map((p: any) => [p.slug, p]));
-const stress = rankStress(comps, rows.map((r: any) => bySlug.get(r.slug)),
-  snap.as_of, cal.selected);
-const tracking: Record<string, string> = {};
-for (const r of rows) if (bySlug.get(r.slug).listed_at) tracking[r.slug] = bySlug.get(r.slug).listed_at;
-const clipped = rows.filter((r: any) => r.growth != null
-  && (r.growth < CHANGE_BOUNDS[0] || r.growth > CHANGE_BOUNDS[1])).length;
-const carry: Record<string, number> = {};
-for (const r of rows) carry[r.slug] = modeledCarry(r.plan.cap, r.plan.days);
-const launch = JSON.parse(readFileSync(join(root, 'lib', 'launch-review.json'), 'utf8'));
-
-const boardText = JSON.stringify({rows}) + '\n';
-const boardSha = sha256(boardText);
-const documented = rows.filter((r: any) => r.plan.source);
-const costScenarios = {
-  carry_rate: CARRY_RATE,
-  gas_and_carry: rows.filter((r: any) => r.plan.fee).length,
-  gas_unknown: rows.filter((r: any) => r.plan.tx > 0 && !r.plan.fee).length,
-  no_capital: rows.filter((r: any) => r.plan.tx === 0).length,
-};
-const k4 = cal.validation.find((v: any) => v.k === 4);
-const summary: Record<string, any> = {
-  snapshot_date: snap.as_of,
-  snapshot_sha256: digest,
-  universe_total: protocols.length,
-  classification: tallies,
-  off_list_at_or_above_floor_on_hold: offListHold,
-  ranked: rows.length,
-  watchlist_covered: rows.filter((r: any) => r.tier === 'Watchlist').length,
-  launch_review: [launch.reviewed ?? launch.reviewedDate ?? null,
-    Object.keys(launch.rows || {}).length],
-  watchlist_total: watchlist.length,
-  documented_routes: documented.length,
-  documented_watchlist_routes: documented.filter((r: any) => r.tier === 'Watchlist').length,
-  tvl_change: {bounds: CHANGE_BOUNDS, clipped_ranked: clipped},
-  board_sha256: boardSha,
-  valuation_proxy: 'Snapshot peer cap, not launch price',
-  fit_count: comps.length,
-  cost_scenarios: costScenarios,
-  pair_order: pairs,
-  abs_error_vs_starter_win_tie_loss: errorWins,
-  rank_resampling: {trials: stress.trials, asset_groups: stress.groups,
-    leaders: rows.slice(0, 5).map((r: any) => [r.slug, ...stress.rows[r.slug]])},
-  tracking_age: {selected: cal.selected === 4,
-    missing_universe: protocols.filter((p: any) => !p.listed_at).length,
-    missing_watchlist: watchlist.filter(s => !bySlug.get(s).listed_at).length,
-    newer_error_with_age: k4.recent},
-  newer_nested: nested,
-  interval_audit_newer: audit.primary.newer,
-  largest_newer_miss: audit.misses[0] || null,
-  limitations: [
-    'No launch odds/eligibility/rewards forecast.',
-    'No live route quotes; gas+carry are scenarios.',
-    'Uncertain coverage limited by sealed fields.',
-  ],
-};
-
-// Write outputs. Dashboard scripts are trimmed (comments, indentation, and
-// blank lines removed) so the dossier text budget is spent on substance.
-mkdirSync(join(outDir, 'dashboard'), {recursive: true});
-writeFileSync(join(outDir, 'board.json'), boardText);
-const trim = (text: string) => text.split('\n')
-  .filter(line => !/^\s*\/\//.test(line))
-  .map(line => line.replace(/^ +/, ''))
-  .filter(line => line.trim() !== '').join('\n') + '\n';
-for (const name of ['index.html', 'app.css'])
-  copyFileSync(join(root, 'dashboard', name), join(outDir, 'dashboard', name));
-for (const name of ['app.js', 'exit-model.js'])
-  writeFileSync(join(outDir, 'dashboard', name),
-    trim(readFileSync(join(root, 'dashboard', name), 'utf8')));
-for (const name of ['valuation.mjs', 'farm.mjs'])
-  writeFileSync(join(outDir, 'dashboard', name),
-    trim(readFileSync(join(root, 'lib', name), 'utf8')));
-writeFileSync(join(outDir, 'dashboard', 'audit-summary.json'),
-  '{\n' + Object.entries(summary)
-    .map(([k, v]) => ` ${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(',\n')
-  + '\n}\n');
-const json = (v: any) => JSON.stringify(v).replace(/</g, '\\u003c');
-const radar = {nested, tvlChangeBounds: CHANGE_BOUNDS, clippedChanges: clipped,
-  carryRate: CARRY_RATE, validation: cal.validation, pairs, errorWins,
-  intervalAudit: audit, selected: cal.selected, recentN: cal.recentN,
-  datedN: cal.datedN, coefficients: cal.beta, digest: boardSha, tallies,
-  asOf: snap.as_of, watch: watchlist.length, floor: snap.floor_usd,
-  referenceCount: comps.length};
-const dataLines = ['window.RADAR=' + json(radar) + ';',
-  'window.RADAR.rows=' + json(rows) + ';',
-  'window.RADAR.ledger=' + json(ledger) + ';',
-  'window.RADAR.tracking=' + json(tracking) + ';',
-  'window.RADAR.rankStress=' + json(stress) + ';',
-  'window.RADAR.carry=' + json(carry) + ';',
-  'window.RADAR.launch=' + json(launch) + ';'];
-writeFileSync(join(outDir, 'dashboard', 'z-data.js'), dataLines.join('\n') + '\n');
-if (!preview) {
-  mkdirSync(join(outDir, 'screenshots'), {recursive: true});
-  for (const name of ['1-board.jpg', '2-detail.jpg', '3-filtered.jpg'])
-    copyFileSync(join(root, 'screenshots', name), join(outDir, 'screenshots', name));
-  writeFileSync(join(outDir, 'dossier.json'),
-    buildDossier(outDir, {text_max_bytes: 65536}));
+// Write a file from scratch so output never inherits a read-only
+// mode from a copied source file.
+function writeFresh(path: string, content: string | Buffer) {
+  mkdirSync(dirname(path), { recursive: true });
+  if (existsSync(path)) unlinkSync(path);
+  writeFileSync(path, content, { mode: 0o644 });
 }
-console.log(`Sounding Radar: ${rows.length} ranked, watchlist `
-  + `${summary.watchlist_covered}/${watchlist.length}, audited ${protocols.length}, `
-  + `board sha256 ${boardSha}`);
+
+// Dashboard scripts ship without comment lines or indentation.
+function trimmed(text: string) {
+  return (
+    text
+      .split("\n")
+      .map((line) => line.replace(/^ +/, ""))
+      .filter((line) => line.trim() !== "" && !line.startsWith("//"))
+      .join("\n") + "\n"
+  );
+}
+
+const sha256 = (data: string | Buffer) =>
+  createHash("sha256").update(data).digest("hex");
+const round3 = (x: number) => Math.round(x * 1000) / 1000;
+const clampDollars = (x: number) =>
+  Math.min(1e14, Math.max(1, Math.round(x)));
+
+const EXCLUDED_CATEGORIES = new Set([
+  "CEX",
+  "Bridge",
+  "Canonical Bridge",
+  "Cross Chain Bridge",
+  "Liquid Staking",
+  "Liquid Restaking",
+  "Restaked BTC",
+]);
+
+// Editorial notes for three rows where the sealed snapshot alone
+// would mislead a reader about what the row represents.
+const CONTEXT: Record<string, { heading: string; text: string; source: string }> = {
+  usdd: {
+    heading: "Existing stablecoin, kept for coverage",
+    text: "USDD already exists as a stablecoin according to its own documentation, so this is not a fresh launch candidate. The sealed watchlist place is preserved for coverage, but the row is held with no capital attached.",
+    source: "USDD Docs · Core Features · reviewed 2026-12-07",
+  },
+  "sentora-curator": {
+    heading: "Grouped under Sentora elsewhere",
+    text: "DefiLlama now groups this curator under Sentora. That grouping does not establish the sealed snapshot's parent field, and it does not show a traded parent token, so the row stays as the snapshot recorded it.",
+    source: "DefiLlama · Sentora profile · reviewed 2026-12-08",
+  },
+  "polymarket-international": {
+    heading: "Identity review, unranked",
+    text: "This row sits off the watchlist and stays unranked while its identity is reviewed. Settlement collateral and outcome positions are not a new protocol token and are not launch evidence; no wagering workflow is offered here.",
+    source: "Polymarket Docs · Polymarket USD / Resolution · reviewed 2026-12-07",
+  },
+};
+
+function classify(p: any, watchlist: Set<string>, floor: number) {
+  if (watchlist.has(p.slug)) return { lane: "Ranked", reason: "Watchlist" };
+  if (p.symbol || p.gecko_id || p.mcap_usd > 0) {
+    return { lane: "Recorded token", reason: "Identifier or positive market cap" };
+  }
+  if (EXCLUDED_CATEGORIES.has(p.category)) {
+    return { lane: "Excluded", reason: p.category };
+  }
+  if (
+    /\b(wrapped|staked|staking|restaked|bridged)\b/i.test(p.name) ||
+    /\s(v\d+(\.\d+)?|\d+\.\d+)$/i.test(p.name)
+  ) {
+    return { lane: "Excluded", reason: "Derivative or version marker" };
+  }
+  if (/^(binance|coinbase|bybit|kraken|bitget|okx|bitfinex|gemini)\b/i.test(p.name)) {
+    return { lane: "Excluded", reason: "Exchange-linked name" };
+  }
+  if (p.tvl_usd >= floor) {
+    return {
+      lane: "Uncertain",
+      reason:
+        "At or above floor, off watchlist; parent field unavailable in sealed snapshot",
+    };
+  }
+  if (!p.category) {
+    return { lane: "Uncertain", reason: "No category to assess product lineage" };
+  }
+  return { lane: "Ranked", reason: "Early" };
+}
+
+// Median error factor of a model fitted on `train`, read on `test`.
+function medianFactor(train: any[], test: any[], k: number, asOf: string) {
+  const beta = fitModel(train, k, asOf);
+  const errors = test
+    .map((p) => Math.abs(Math.log(p.mcap_usd) - predictLog(p, k, beta, asOf)))
+    .sort((a, b) => a - b);
+  return round3(Math.exp(quantile(errors, 0.5)));
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const inputArg = String(args.input || process.env.MAKEFUN_INPUT_DIR || "/input");
+  const outputDir = resolve(
+    String(args.output || process.env.MAKEFUN_OUTPUT_DIR || "/output"),
+  );
+  const inputPath = statSync(inputArg).isDirectory()
+    ? join(inputArg, "snapshot.json")
+    : inputArg;
+
+  const snapshotBytes = readFileSync(inputPath);
+  const snapshotSha = sha256(snapshotBytes);
+  if (snapshotSha !== SNAPSHOT_SHA256) {
+    throw new Error(`snapshot sha256 mismatch: ${snapshotSha}`);
+  }
+  const snapshot = JSON.parse(snapshotBytes.toString("utf8"));
+  const asOf: string = snapshot.as_of;
+  const floor: number = snapshot.floor_usd;
+  const protocols: any[] = snapshot.protocols;
+  const watchlist: string[] = snapshot.watchlist;
+
+  const slugs = new Set(protocols.map((p) => p.slug));
+  if (slugs.size !== protocols.length) throw new Error("duplicate protocol slugs");
+  for (const slug of watchlist) {
+    if (!slugs.has(slug)) throw new Error(`watchlist slug missing: ${slug}`);
+  }
+  const watchSet = new Set(watchlist);
+
+  // Account for the whole universe before ranking anything.
+  const ledger = protocols.map((p) => {
+    const { lane, reason } = classify(p, watchSet, floor);
+    return {
+      name: p.name,
+      slug: p.slug,
+      lane,
+      reason,
+      tvl: p.tvl_usd,
+      category: p.category,
+      context: CONTEXT[p.slug] || null,
+    };
+  });
+  const laneOf = new Map(ledger.map((row) => [row.slug, row]));
+  const rankedProtocols = protocols.filter(
+    (p) => laneOf.get(p.slug)?.lane === "Ranked",
+  );
+
+  const model = calibrate(protocols, asOf, { candidates: rankedProtocols });
+
+  // Nested selection: re-run model choice inside the older dated
+  // comparables only, then read that choice on the newer holdout.
+  const dated = model.comparables
+    .filter((p: any) => p.listed_at)
+    .sort((a: any, b: any) =>
+      a.listed_at === b.listed_at
+        ? a.slug < b.slug
+          ? -1
+          : 1
+        : a.listed_at < b.listed_at
+          ? -1
+          : 1,
+    );
+  const holdout = dated.slice(-model.recentN);
+  const holdoutIds = new Set(holdout.map(assetId));
+  const nestedTrain = dated
+    .slice(0, -model.recentN)
+    .filter((p: any) => !holdoutIds.has(assetId(p)));
+  const nestedChoice = calibrate(nestedTrain, asOf, { light: true }).selected;
+  const nested = [
+    nestedChoice,
+    medianFactor(nestedTrain, holdout, nestedChoice, asOf),
+    medianFactor(nestedTrain, holdout, 0, asOf),
+  ];
+
+  const rows = rankedProtocols
+    .map((p) => {
+      const est = model.estimate(p);
+      const { plan, steps } = farm(p);
+      return {
+        slug: p.slug,
+        name: p.name,
+        tier: laneOf.get(p.slug)?.reason,
+        category: p.category,
+        chains: p.chains,
+        tvl: p.tvl_usd,
+        growth: p.change_7d,
+        age: ageDays(p, asOf),
+        implied_value_usd: clampDollars(est.value),
+        low: clampDollars(est.low),
+        high: clampDollars(est.high),
+        explain: {
+          size: clampDollars(est.sizeOnly),
+          growth: Math.round(est.growthFactor * 10000) / 10000,
+          age: Math.round(est.ageFactor * 10000) / 10000,
+        },
+        comps: model.neighbors(p),
+        plan,
+        farm_steps: steps,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.implied_value_usd - a.implied_value_usd ||
+        (a.slug < b.slug ? -1 : 1),
+    )
+    .map((row, index) => ({ rank: index + 1, ...row }));
+
+  if (rows.length < 100 || rows.length > 4000) {
+    throw new Error(`board size out of range: ${rows.length}`);
+  }
+  const boardSlugs = new Set(rows.map((r) => r.slug));
+  for (const slug of watchlist) {
+    if (!boardSlugs.has(slug)) throw new Error(`watchlist row missing: ${slug}`);
+  }
+  validateFarmSteps(rows);
+
+  const boardJson = JSON.stringify({ rows }) + "\n";
+  const boardSha = sha256(boardJson);
+
+  // Tallies and audit figures shared by the summary and dashboard.
+  const tallies: Record<string, number> = {};
+  for (const row of ledger) tallies[row.lane] = (tallies[row.lane] || 0) + 1;
+  const launchReview = JSON.parse(
+    readFileSync(join(repoRoot, "lib", "launch-review.json"), "utf8"),
+  );
+  const clipped = rows.filter(
+    (r) =>
+      typeof r.growth === "number" &&
+      (r.growth < CHANGE_BOUNDS[0] || r.growth > CHANGE_BOUNDS[1]),
+  ).length;
+  const documented = rows.filter((r) => r.plan.source);
+  const missingUniverse = protocols.filter((p) => !p.listed_at).length;
+  const missingWatchlist = protocols.filter(
+    (p) => watchSet.has(p.slug) && !p.listed_at,
+  ).length;
+  const leaders = rows
+    .slice(0, 5)
+    .map((r) => [r.slug, ...model.rankStress.perSlug[r.slug]]);
+
+  const audit = {
+    snapshot_date: asOf,
+    snapshot_sha256: snapshotSha,
+    universe_total: protocols.length,
+    classification: tallies,
+    off_list_at_or_above_floor_on_hold: ledger.filter(
+      (r) => r.lane === "Uncertain" && r.tvl >= floor,
+    ).length,
+    ranked: rows.length,
+    watchlist_covered: rows.filter((r) => r.tier === "Watchlist").length,
+    launch_review: [launchReview.reviewed, Object.keys(launchReview.rows).length],
+    watchlist_total: watchlist.length,
+    documented_routes: documented.length,
+    documented_watchlist_routes: documented.filter((r) => r.tier === "Watchlist")
+      .length,
+    tvl_change: { bounds: CHANGE_BOUNDS, clipped_ranked: clipped },
+    board_sha256: boardSha,
+    valuation_proxy: "Snapshot cap, not launch price",
+    fit_count: model.fitCount,
+    cost_scenarios: {
+      carry_rate: carryRate,
+      gas_and_carry: rows.filter((r) => r.plan.fee).length,
+      gas_unknown: rows.filter((r) => r.plan.tx > 0 && !r.plan.fee).length,
+      no_capital: rows.filter((r) => r.plan.tx === 0).length,
+    },
+    pair_order: model.pairs,
+    abs_error_vs_starter_win_tie_loss: model.errorWins,
+    rank_resampling: {
+      trials: model.rankStress.trials,
+      asset_groups: model.rankStress.assetGroups,
+      leaders,
+    },
+    tracking_age: {
+      selected: model.selected === 4,
+      missing_universe: missingUniverse,
+      missing_watchlist: missingWatchlist,
+      newer_error_with_age: model.validation.find((v: any) => v.k === 4)?.recent,
+    },
+    newer_nested: nested,
+    interval_audit_newer: model.intervalAudit.newer,
+    largest_newer_miss: model.largestNewerMiss,
+    limitations: [
+      "No launch odds or rewards",
+      "No live route quotes",
+      "Uncertain coverage",
+    ],
+  };
+
+  const dashboardOut = join(outputDir, "dashboard");
+  writeFresh(
+    join(dashboardOut, "index.html"),
+    readFileSync(join(repoRoot, "dashboard", "index.html")),
+  );
+  writeFresh(
+    join(dashboardOut, "app.css"),
+    readFileSync(join(repoRoot, "dashboard", "app.css")),
+  );
+  for (const file of ["app.js", "exit-model.js"]) {
+    writeFresh(
+      join(dashboardOut, file),
+      trimmed(readFileSync(join(repoRoot, "dashboard", file), "utf8")),
+    );
+  }
+  for (const file of ["valuation.mjs", "farm.mjs"]) {
+    writeFresh(
+      join(dashboardOut, file),
+      trimmed(readFileSync(join(repoRoot, "lib", file), "utf8")),
+    );
+  }
+  writeFresh(join(outputDir, "board.json"), boardJson);
+  writeFresh(
+    join(dashboardOut, "audit-summary.json"),
+    JSON.stringify(audit, null, 2) + "\n",
+  );
+
+  const jsonForScript = (value: unknown) =>
+    JSON.stringify(value).replaceAll("<", "\\u003c");
+  const tracking: Record<string, string | null> = {};
+  const carry: Record<string, number> = {};
+  for (const p of rankedProtocols) tracking[p.slug] = p.listed_at;
+  for (const r of rows) {
+    carry[r.slug] = Math.round(modeledCarry(r.plan.cap, r.plan.days) * 100) / 100;
+  }
+  const zData = [
+    `window.RADAR=${jsonForScript({
+      nested,
+      tvlChangeBounds: CHANGE_BOUNDS,
+      clippedChanges: clipped,
+      carryRate,
+      asOf,
+      watch: watchlist,
+      floor,
+      referenceCount: model.fitCount,
+      validation: model.validation,
+      pairs: model.pairs,
+      errorWins: model.errorWins,
+      intervalAudit: model.intervalAudit,
+      selected: model.selected,
+      recentN: model.recentN,
+      datedN: model.datedN,
+      coefficients: model.coefficients,
+      digest: boardSha,
+      tallies,
+      trackingMissing: { universe: missingUniverse, watchlist: missingWatchlist },
+    })};`,
+    `window.RADAR.rows=${jsonForScript(rows)};`,
+    `window.RADAR.ledger=${jsonForScript(ledger)};`,
+    `window.RADAR.tracking=${jsonForScript(tracking)};`,
+    `window.RADAR.rankStress=${jsonForScript(model.rankStress.perSlug)};`,
+    `window.RADAR.carry=${jsonForScript(carry)};`,
+    `window.RADAR.launch=${jsonForScript(launchReview)};`,
+    "",
+  ].join("\n");
+  writeFresh(join(dashboardOut, "z-data.js"), zData);
+
+  if (!args.preview) {
+    for (const shot of ["1-board.jpg", "2-detail.jpg", "3-filtered.jpg", "4-farm-exit.jpg"]) {
+      writeFresh(
+        join(outputDir, "screenshots", shot),
+        readFileSync(join(repoRoot, "screenshots", shot)),
+      );
+    }
+    const dossier = await buildDossier(outputDir, { text_max_bytes: 65536 });
+    writeFresh(join(outputDir, "dossier.json"), Buffer.from(dossier));
+  }
+
+  console.log(
+    `Sounding Radar: ${rows.length} ranked, ${audit.watchlist_covered}/${watchlist.length} watchlist, ${ledger.length} accounted, board sha256 ${boardSha}`,
+  );
+}
+
+await main();

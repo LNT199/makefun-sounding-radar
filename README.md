@@ -3,60 +3,113 @@
 [![rank](https://make.fun/badge/token-radar-01/LNT199/makefun-sounding-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/LNT199/makefun-sounding-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
+Sounding Radar ranks 178 pre-token protocols from a sealed snapshot by conditional implied launch cap.
+It pairs each estimate with a costed, exit-first farm plan and an offline dashboard — no launch odds, live quotes, or trades.
 
-[![make.fun](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
-[![rank](https://make.fun/badge/token-radar-01/LNT199/makefun-sounding-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard)
-[![reward](https://makefun/badge/token-radar-01/LNT199/makefun-sounding-radar/reward.svg)](https://make.fun/bounty/token-radar-01/leaderboard)
+## What it is
 
-Sounding Radar ranks 178 pre-token protocols by estimated market cap if a token launches, working from a sealed DefiLlama snapshot dated 2026-11-14.
-Every row carries a costed farm plan and an exit rehearsal, with no launch odds or rewards assumed anywhere.
+An offline research board built from one sealed DefiLlama snapshot dated
+2026-11-14. Every one of the 758 protocols in the snapshot is accounted for
+in an audit ledger, and the 178 that look genuinely pre-token — the 40
+watchlist names plus 138 early signals below the floor — are ranked by a
+conditional implied launch cap: what a token might be worth *if* one
+launched and *if* it priced like similar protocols that already trade.
+Each ranked row also carries a costed, exit-first farm plan: the route a
+small test position would take, what gas and carry would cost, and how
+the position would be unwound. The dashboard adds exit rehearsals that
+split a hypothetical withdrawal into cash received, in-kind remainder,
+and balance still inside the vault.
 
-## What it does
+It is deliberately not a prediction machine. There is no launch
+probability, no reward estimate, no live quote, no wallet connection,
+and no trade execution anywhere in the output. The dashboard is static
+and works offline.
 
-The radar audits all 758 protocols in the snapshot, assigns each one a lane with a stated reason, and ranks the 178 that pass as pre-token candidates. Every ranked row shows a conditional launch-cap estimate with an 80% target band, the closest priced comparables behind the estimate, and a costed plan for rehearsing entry and exit. Nothing on the board is a launch forecast: the estimate answers "how large might a token be if one existed", never "will one launch" or "what will farming pay".
+## Running it
 
-## How to run
-
-Node 24 runs the entry directly, with no installs and no network:
+Requires Node 22 or newer (the entry point is TypeScript with erasable
+types only, which modern Node runs directly). No dependencies.
 
 ```sh
-MAKEFUN_OUTPUT_DIR=out node main.ts --input /path/to/snapshot.json
+node main.ts --input /path/to/input --output /path/to/output
 ```
 
-The snapshot path can also come from `MAKEFUN_INPUT_DIR` (a directory holding `snapshot.json`, or a `.json` file), defaulting to `/input/snapshot.json`; output defaults to `/output`. The run verifies the snapshot sha256 before doing anything, then writes `board.json`, a static dashboard under `dashboard/`, the screenshots, and `dossier.json`. Add `--preview` to skip screenshots and the dossier. Two runs on the same snapshot are byte-identical.
+`--input` accepts a directory containing `snapshot.json` or a direct
+path to the JSON file; it defaults to `MAKEFUN_INPUT_DIR` or `/input`.
+`--output` defaults to `MAKEFUN_OUTPUT_DIR` or `/output`. The snapshot
+bytes are checked against a pinned SHA-256 before anything is parsed,
+so the board always describes the same sealed universe. Outputs are
+`board.json` (the ranked rows), a static `dashboard/` (board, detail,
+ledger, and method views plus an audit summary), screenshots, and a
+`dossier.json`. `--preview` skips the screenshots and dossier.
 
 ## Method
 
-Classification runs in a fixed order: watchlist first, then protocols with a recorded token identifier or positive market cap, then non-comparable categories (bridges, liquid staking, exchanges, and similar), derivative or version-marked names, and exchange-linked names. Large off-watchlist protocols and uncategorised ones are held as uncertain rather than guessed at. The result is 178 ranked (40 watchlist, 138 early), 416 recorded tokens, 145 excluded, and 19 uncertain, each with its reason in the audit ledger.
+**Classification.** Watchlist protocols are ranked. Anything already
+carrying a symbol, a price-feed id, or a positive market cap is recorded
+as an existing token. Exchanges, bridges, and liquid staking/restaking
+categories are excluded, as are wrapped/staked/versioned names and
+exchange-linked names. Off-watchlist protocols at or above the $50M
+floor, and rows with no category to judge lineage by, are held as
+uncertain rather than guessed at. The result: 178 ranked, 416 recorded
+tokens, 145 excluded, 19 uncertain.
 
-Valuation fits a robust Huber regression of log market cap on log TVL and clipped 7-day TVL change across 90 priced, comparable peers. Model size is chosen by three checks — slug-hash folds, a newer tracking cohort, and leaving whole sectors out — and a larger model must earn its place on all three. The band comes from out-of-fold residuals. Honesty checks include a nested holdout where selection is rerun on training data only, an interval audit that rebuilds the band inside each split with same-asset rows kept out of training, pair-order and error-win counts against the kit starter formula, and 128 bootstrap refits that show how much each rank moves when the peer evidence is perturbed.
+**Valuation.** Ninety priced comparables (positive cap, outside the
+excluded categories) fit a robust log-linear model of market cap on
+centred log TVL, clipped seven-day TVL growth (bounded to [-60%, +120%]
+so one noisy week cannot dominate), and log tracking age. Fitting is
+weighted least squares with Huber reweighting. Candidate sizes — a
+starter rule of thumb (a quarter of TVL, nudged by growth and age),
+two, three, and four terms — are scored on hash folds,
+leave-one-category-out folds, and a newer-cohort split that holds back
+the 21 most recently listed comparables. A larger model only replaces
+the two-term model if it wins on both hash folds and the newer cohort
+without giving much back on category folds. The three-term model
+(size plus growth) was selected; the published band is the 10th–90th
+percentile of its out-of-fold residuals.
 
-## Headline numbers
+**Farm plans.** Forty-one protocols have individually documented
+routes checked against project documentation in December 2026; the rest
+follow a category template (lending, vault, liquidity, and so on, with
+read-only templates for derivatives, RWA access checks, and prediction
+markets). Only five documented routes are simulated with capital; the
+rest are watch-only. Gas is a round-trip range per chain, carry is a
+4% annual opportunity cost on a $100 test position held 14 days, and
+every plan is five steps ending in an exit rehearsal.
 
-- 178 of 758 protocols ranked, including all 40 required watchlist rows.
-- Held-out median error ×4.32 on 21 newer peers, against ×4.63 for the starter formula, with the model size chosen on training data only.
-- The 80% target band covered 13 of 21 newer peers in the separate interval audit.
-- 41 ranked rows carry a source-backed route review; 4 rows are coverage holds where a token or product asset already exists.
+## Validation, honestly
 
-## Farm plan cost model
+On the held-out newer cohort the fixed three-term model has a median
+error factor of ×2.810, against ×4.626 for the starter rule. But that
+flatters the process: when model size is re-selected inside the
+training data alone (nested selection), it picks the two-term model
+and the newer-cohort median error is ×4.321, barely better than the
+starter's ×4.626. On hash folds the figures are ×3.696 nested, ×3.673
+fixed three-term, and ×4.511 starter. The 80% interval covered 13 of
+21 newer-cohort comparables. Head-to-head against the starter, the
+selected model's absolute error wins 56, ties 0, and loses 34 on hash
+folds, and wins 14, ties 0, loses 7 on the newer cohort.
 
-Each row carries five steps: verify, preflight, simulate, monitor, exit. Where a route is documented in official sources, the plan follows that route and stays read-only unless a paper simulation is supported. Costs are scenario ranges, not quotes: round-trip gas by chain plus a 4%-per-year carry charge on a $100 test position over 14 days. The hurdle is the amount a future reward would have to clear before the position broke even on modeled costs alone; no yield, points, or reward is credited anywhere.
+Two checks cut against trusting the top of the board. In a shortlist
+check, each model recovers only 1 of the 5 largest observed caps among
+comparables, and Rain — the largest — ranks only around 20th–21st, so
+a median-error edge does not validate the top five. And the result is
+fragile: the error gap over the starter is positive in 19 of 21
+leave-one-out deletions, but deleting Mansory or XSY reverses it.
 
 ## Limitations
 
-Snapshot market caps are not launch prices, and peer caps move after the snapshot date. No launch odds, eligibility, or rewards are forecast. Gas ranges are scenarios rather than live quotes, and exit liquidity, queues, and access restrictions can change or block an exit entirely. Eligibility for any future distribution is unverified for every row. Uncertain protocols are held out because the sealed snapshot lacks the parent fields needed to judge them.
+The estimate is a snapshot cap proxy, not a launch price: it says
+nothing about float, allocation, vesting, or whether a token ever
+exists. Farm fees are illustrative ranges, not quotes, and the 4%
+carry is an opportunity-cost assumption, not a yield. Documented
+routes were checked in December 2026 and can change; several rows are
+coverage holds kept only so the sealed watchlist stays fully accounted
+for. Nineteen protocols remain uncertain because the sealed snapshot
+has no parent field to resolve them.
 
-## Layout
-
-- `main.ts` — classification, valuation wiring, audits, and output writing.
-- `lib/valuation.mjs` — the robust log-cap model, selection checks, and audits.
-- `lib/farm.mjs` — category routes, documented routes, and the cost model.
-- `lib/board-shape.mjs` — board and farm-step validation.
-- `lib/launch-review.json` — dated launch-evidence review data.
-- `dashboard/` — the static research terminal (`index.html`, `app.css`, `app.js`, `exit-model.js`).
-- `screenshots/` — board, detail, and filtered views.
-- `vendor/makefun-board.ts` — the kit dossier library, included unchanged.
-
-## License
-
-MIT. See `LICENSE`.
+The top estimate deserves a specific warning. It comes from a pooled
+fit: Steakhouse Financial reports $2.754B of TVL, only 3 of the 90
+comparables are that large, and the sole priced Risk Curator comparable
+(API3) is much smaller, so the head of the board is an extrapolation
+well beyond the priced evidence in its own category.
